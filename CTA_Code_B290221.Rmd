@@ -1,0 +1,709 @@
+---
+title: 'Women on Screen, Men in Words: A Computational Analysis of Gendered Dialogue
+  in Hollywood Film'
+author: "B290221"
+date: "24/04/2026"
+output:
+  word_document:
+    toc: true
+    toc_depth: 2
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    keep_tex: false
+  html_document:
+    toc: true
+    toc_depth: '2'
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(
+  echo = TRUE,         
+  warning = FALSE,     # Hide warning messages
+  message = FALSE,     # Hide package-loading messages to keep output clean
+  fig.width = 7,       # Default figure width
+  fig.height = 4.5,    # Default figure height
+  fig.align = "center",
+  cache = TRUE         
+)
+```
+
+
+```{r load-libraries}
+# ============================================================================
+# STEP 1: load packages
+# ============================================================================
+
+library(tidyverse)    # Bundle including dplyr (data manipulation),
+                      # ggplot2 (plotting), stringr (string operations),
+                      # and tidyr (reshaping).
+
+library(quanteda)     # Main text-analysis framework used in our course.
+                      # Provides corpus(), tokens(), dfm(), dictionary(),
+                      # dfm_lookup(). Fast because it uses C++ under the hood.
+
+library(quanteda.textstats) # Extra statistics for quanteda objects.
+
+library(textstem)     # Lemmatization — reduces words to their base form
+                      # (e.g. "running" -> "run", "better" -> "good").
+                      # I use this so the dictionary stems match more word forms.
+
+library(scales)       # Makes ggplot2 axis formatting nicer (e.g. percentages).
+library(knitr)        # For kable() — prints tables nicely in the knit output.
+library(broom)        # Turns messy statistical model outputs (like t.test) into clean tidy data frames.
+
+# Set a plotting theme once so every ggplot has the same look.
+theme_set(theme_minimal(base_size = 11))
+
+# Set a seed so any random sampling (e.g. validation checks) is reproducible.
+set.seed(42)
+```
+
+# Data and Method
+## Loading the Cornell corpus
+```{r load-data}
+# ============================================================================
+# STEP 2: Load the 3 Cornell corpus files
+# ----------------------------------------------------------------------------
+# Cornell ships four text files. The field separator is an unusual string:
+#   " +++$+++ "    (with one space on each side)
+# Encoding is Latin-1 (a.k.a. ISO-8859-1), NOT UTF-8. 
+#Using the wrong encoding produces garbled characters on older movie titles.
+#
+# I've downloaded the zip from https://www.cs.cornell.edu/~cristian/Cornell_Movie-Dialogs_Corpus.html
+# and unzip them in my own laptop
+# ============================================================================
+
+# Define the separator once so I don't retype it.
+sep <- " \\+\\+\\+\\$\\+\\+\\+ "
+# I have to escape the + and $ with backslashes because they are special characters in regular expressions; otherwise strsplit() misreads them.
+
+# ----------read movie_titles_metadata.txt ----------
+# Columns: movieID, title, year, IMDB_rating, n_votes, genres
+# `genres` is stored as a Python-style list string: "['action', 'crime']".
+# I read the file line-by-line, split, then parse the genre list manually.
+
+movie_titles_raw <- readLines(
+  "movie_titles_metadata.txt",
+  encoding = "latin1"                  # Correct encoding for this file
+)
+
+# For each line, split on the separator into a 6-element vector.
+# strsplit() returns a list (one vector per line). I then use sapply() to pick out columns 1..5 as strings and column 6 separately for parsing.
+movies <- tibble(
+  line = movie_titles_raw
+) |>                                    # Native R pipe; sends `line` forward
+  separate(
+    line,
+    into = c("movieID", "title", "year", "imdb_rating", "n_votes", "genres_raw"),
+    sep = sep,
+    extra = "merge",                    # If there are extra fields, merge them
+    fill = "right"
+  )
+
+# Clean up:
+movies <- movies |>
+  mutate(
+    # year sometimes has e.g. "1999/I" suffix — strip non-digits for safety.
+    year = as.integer(str_extract(year, "\\d{4}")),
+    imdb_rating = as.numeric(imdb_rating),
+    # Convert the Python-list string "['action', 'crime']" into a real R list.
+    # I strip the brackets and quotes, then split on commas.
+    genres = str_remove_all(genres_raw, "[\\[\\]']") |>
+              str_split(",\\s*")
+  )
+
+# ---------- read movie_characters_metadata.txt ----------
+# Columns: characterID, char_name, movieID, movie_title, gender, credits_pos
+# gender codes: 'm', 'f', or '?' (unknown)
+# basic steps are as same as above
+chars_raw <- readLines(
+  "movie_characters_metadata.txt",
+  encoding = "latin1"
+)
+
+characters <- tibble(line = chars_raw) |>
+  separate(
+    line,
+    into = c("characterID", "char_name", "movieID",
+             "movie_title", "gender", "credits_pos"),
+    sep = sep,
+    extra = "merge",
+    fill = "right"
+  ) |>
+  # Normalise gender to lowercase. Empty / '?' / '' all mean unknown.
+  mutate(gender = str_to_lower(str_trim(gender)),
+         gender = if_else(gender %in% c("m", "f"), gender, NA_character_))
+
+# ---------- read movie_lines.txt ----------
+# Columns: lineID, characterID, movieID, char_name, text
+# This is the big one — 304,713 utterances.
+
+lines_raw <- readLines(
+  "movie_lines.txt",
+  encoding = "latin1"
+)
+
+lines <- tibble(line = lines_raw) |>
+  separate(
+    line,
+    into = c("lineID", "characterID", "movieID", "char_name", "text"),
+    sep = sep,
+    extra = "merge",
+    fill = "right"
+  ) |>
+  # Drop lines with missing text (a few lines have NA after separation).
+  filter(!is.na(text), text != "")
+
+# Quick sanity check — how many rows did I get
+cat("Movies:", nrow(movies), "\n")
+cat("Characters:", nrow(characters), "\n")
+cat("Utterances:", nrow(lines), "\n")
+```
+
+## Building the analytic sample
+```{r build-sample}
+# ============================================================================
+# STEP 3: Filter and join analytic sample frame
+# ----------------------------------------------------------------------------
+# I apply three filters, in order, and explain each:
+#   (1) Keep only characters with known gender (m/f) — what my research question asks.
+#   (2) Keep only movies tagged 'action' or 'romance', but not both, I want clean between-genre comparison.
+#   (3) Keep only utterances from those characters in those movies.
+# Then I add up to the character level (one row per character, all their dialogue joined into one text blob).
+# ============================================================================
+
+# ---------- classify each movie as action, romance, or exclude ----------
+movies <- movies |>
+  mutate(
+    has_action  = map_lgl(genres, ~ "action"  %in% .x),
+    has_romance = map_lgl(genres, ~ "romance" %in% .x),
+    genre_class = case_when(
+      has_action  & !has_romance ~ "Action",
+      has_romance & !has_action  ~ "Romance",
+      TRUE ~ NA_character_                   # Both or neither -> drop
+    )
+  )
+
+# how many of each?
+movies |> count(genre_class)
+
+# Keep only Action or Romance films:
+movies_kept <- movies |> filter(!is.na(genre_class))
+
+# ---------- keep characters whose movie survived and whose gender is known
+chars_kept <- characters |>
+  filter(!is.na(gender)) |>
+  inner_join(movies_kept |> select(movieID, genre_class, year),
+             by = "movieID")
+
+# how many characters per gender × genre?
+chars_kept |> count(gender, genre_class) |> print()
+
+# ---------- keep lines spoken by those characters -----------------------
+lines_kept <- lines |>
+  inner_join(chars_kept |> select(characterID, gender, genre_class, year),
+             by = "characterID")
+
+cat("Utterances retained:", nrow(lines_kept), "\n")
+
+# ---------- sum all lines per character into one document --------
+# I paste a character's lines together with spaces so they form one document.
+# Choosing character-level is because lines are very short, often 1-5 words, which makes per-line proportions extremely noisy.
+character_docs <- lines_kept |>
+  group_by(characterID, gender, genre_class, year) |>
+  summarise(
+    text = str_c(text, collapse = " "),    # paste all lines with a space
+    n_lines = n(),                          # how many lines this character has
+    .groups = "drop"
+  ) |>
+  # Drop characters with very little dialogue, their proportions are unreliable.
+  # Threshold is a preprocessing decision to justify in the essay.
+  filter(n_lines >= 5)
+
+cat("Characters retained:", nrow(character_docs), "\n")
+```
+
+
+## Constructing the agency and communion dictionaries
+
+```{r build-dictionaries}
+# ============================================================================
+# STEP 4: define dictionaries
+# ----------------------------------------------------------------------------
+# I build two dictionaries of word STEMS. The asterisk `*` is a wildcard inside quanteda dictionaries: "lov*" matches love, loved, lover, loving, lovely, etc. This saves me from listing every inflection.
+# ============================================================================
+
+agency_dict <- dictionary(list(
+  agency = c(
+    # -- Achievement / success
+    "achiev*", "accomplish*", "succeed*", "success*", "win*", "won",
+    "victor*", "triumph*", "master*", "conquer*", "earn*", "goal*",
+    "attain*", "gain*",
+    # -- Power / control / dominance
+    "power*", "control*", "command*", "rule*", "led", "dominat*",
+    "authorit*", "forc*", "strong*", "might*", "chief", "boss*",
+    "govern*", "direct*",
+    # -- Independence / autonomy
+    "independ*", "autonom*", "freedom", "liberat*", "decid*", "choice*",
+    # -- Assertion / boldness / competition
+    "assert*", "confid*", "bold*", "brav*", "fight*", "fought",
+    "challeng*", "compet*", "aggress*", "tough*", "determin*",
+    "courag*", "fearless*",
+    # -- Competence / skill
+    "skill*", "talent*", "capabl*", "expert*", "smart*", "clever*",
+    "intellig*", "qualif*", "abilit*"
+  )
+))
+
+communion_dict <- dictionary(list(
+  communion = c(
+    # -- Care / help / support
+    "car*", "help*", "support*", "nurtur*", "protect*", "assist*",
+    "aid*", "comfort*", "sooth*",
+    # -- Warmth / affection
+    "lov*", "affection*", "kind*", "warm*", "friend*", "tender*",
+    "gentl*", "sweet*", "dear*", "cherish*", "ador*", "embrac*",
+    # -- Morality / trust / loyalty
+    "honest*", "fair*", "trust*", "moral*", "virtu*", "decent*", "loyal*",
+    # -- Relationship / togetherness / community
+    "together", "shar*", "cooperat*", "connect*", "bond*", "famil*",
+    "relation*", "communit*", "union", "unit*", "collabor*",
+    # -- Empathy / concern / forgiveness
+    "understand*", "sympath*", "compassion*", "concern*", "sorry",
+    "apolog*", "forgiv*", "empath*"
+  )
+))
+
+# Combine into one dictionary object for convenient lookup.
+big_two <- dictionary(c(agency_dict, communion_dict))
+
+# Print the dictionary sizes as a sanity check.
+cat("Agency stems:", length(agency_dict[["agency"]]), "\n")
+cat("Communion stems:", length(communion_dict[["communion"]]), "\n")
+```
+
+
+## Tokenising and counting dictionary words
+
+```{r apply-dict}
+# ============================================================================
+# STEP 5: tokenise the character document and  apply dictionary
+# ----------------------------------------------------------------------------
+# quanteda workflow:
+#   corpus()      -> a named bundle of texts, each with docvars (metadata)
+#   tokens()      -> split each document into a vector of word tokens
+#   tokens_lookup -> count how many tokens match each dictionary category
+#   dfm()         -> turn the lookup result into a document-feature matrix
+# ============================================================================
+
+# build a quanteda corpus. docid_field gives each doc a unique id, text_field tells quanteda which column has the text.
+corp <- corpus(
+  character_docs,
+  docid_field = "characterID",
+  text_field = "text"
+)
+
+# tokenise. using quanteda to avoid the conflicts with other packages
+toks <- quanteda::tokens(
+  corp,
+  remove_punct   = TRUE,
+  remove_numbers = TRUE,
+  remove_symbols = TRUE
+)
+toks <- quanteda::tokens_tolower(toks)
+
+# record total tokens per document before dictionary lookup.
+#     I need this as the denominator for proportions.
+total_tokens <- ntoken(toks)
+
+# apply the dictionary. `valuetype = "glob"` treats * as a wildcard.
+dict_counts <- toks |>
+  tokens_lookup(dictionary = big_two, valuetype = "glob") |>
+  dfm() |>                         # document-feature matrix
+  convert(to = "data.frame")       # convert to a regular data frame
+
+# attach total_tokens, then compute the three outcome variables.
+#     Young & Soroka (2012) style ratio: (A - C) / (A + C)
+#       -> +1 means purely agentic, -1 purely communal.
+results <- dict_counts |>
+  rename(characterID = doc_id) |>
+  mutate(total_tokens = as.integer(total_tokens)) |>
+  left_join(character_docs |>
+              select(characterID, gender, genre_class, year, n_lines),
+            by = "characterID") |>
+  mutate(
+    agency_prop    = agency / total_tokens,
+    communion_prop = communion / total_tokens,
+    ac_score = (agency - communion) / (agency + communion + 1e-9)
+    # +1e-9 avoids division by zero when a character has 0 of both.
+  )
+
+# Peek at the first rows.
+results |>
+  select(characterID, gender, genre_class, year,
+         total_tokens, agency, communion, agency_prop, communion_prop, ac_score) |>
+  head(10)
+```
+
+
+# Findings
+
+## Descriptive overview
+
+```{r descriptives}
+# ============================================================================
+# STEP 6: descriptive table, means by gender × genre
+# ============================================================================
+
+summary_tbl <- results |>
+  group_by(gender, genre_class) |>
+  summarise(
+    N = n(),
+    mean_agency_prop    = mean(agency_prop,    na.rm = TRUE),
+    mean_communion_prop = mean(communion_prop, na.rm = TRUE),
+    mean_ac_score       = mean(ac_score,       na.rm = TRUE),
+    .groups = "drop"
+  )
+
+kable(summary_tbl,
+      digits = 4,
+      caption = "Mean agency and communion word proportions by gender × genre")
+```
+
+
+## H1: Gender differences in agency and communion
+```{r h1-test}
+# ============================================================================
+# STEP 7: test H1 — do men use more agentic and fewer communal words?
+# ----------------------------------------------------------------------------
+# I use Welch's t-test (does not assume equal variances across groups).
+# also report the mean difference and a 95% CI via broom::tidy().
+# ============================================================================
+
+h1_agency <- t.test(agency_prop ~ gender, data = results)
+h1_communion <- t.test(communion_prop ~ gender, data = results)
+h1_score <- t.test(ac_score ~ gender, data = results)
+
+# Tidy the three tests into one table.
+bind_rows(
+  tidy(h1_agency)    |> mutate(outcome = "Agency proportion"),
+  tidy(h1_communion) |> mutate(outcome = "Communion proportion"),
+  tidy(h1_score)     |> mutate(outcome = "Agency-Communion score")
+) |>
+  select(outcome, estimate1, estimate2, statistic, p.value, conf.low, conf.high) |>
+  kable(digits = 4,
+        col.names = c("Outcome", "Mean (F)", "Mean (M)", "t", "p", "CI low", "CI high"),
+        caption = "H1: Welch two-sample t-tests by gender")
+```
+
+
+## H2: Gender × genre interaction
+
+```{r h2-test}
+# ============================================================================
+# test H2 — does the gender gap differ between action and romance?
+# ----------------------------------------------------------------------------
+# A linear regression with an interaction term. The coefficient on `gender:genre` tells us whether the male-female difference is larger in one genre than the other. Significant interaction = H2 supported.
+# ============================================================================
+
+h2_model <- lm(ac_score ~ gender * genre_class, data = results)
+summary(h2_model)
+
+# Pretty table of coefficients with CIs.
+tidy(h2_model, conf.int = TRUE) |>
+  kable(digits = 4,
+        caption = "H2: Linear regression, A-C score on gender × genre")
+```
+
+## H3: Time trend in female agency, action films
+```{r}
+# agentic and communal words show in all time
+results |>
+     filter(!is.na(year)) |>
+     mutate(decade = paste0(floor(year / 10) * 10, "s")) |>
+     count(decade, genre_class, gender) |>
+     pivot_wider(names_from = c(genre_class, gender), 
+                 values_from = n, values_fill = 0) |>
+     arrange(decade)
+
+# as you can see here, there's only single-digit female and male characters in action movies before 1970s, so taking these data into analysis may cause the result unreliable. also, there're more female images showing up in Hollywood after 1980s,such as Patrice Dellaplane in Action Jackson, so it's better to analyze data after 1980s as it has more characters appear.
+```
+
+```{r h3-time}
+# ============================================================================
+# test H3 — has female agency in action films risen over time?
+# ----------------------------------------------------------------------------
+# I bucket years into decades so each bin has reasonable N.
+# Then I model agency_prop as a function of gender and decade within the Action subset.
+# ============================================================================
+
+# Bucket years into decades, dropping characters with no year info.
+results_decade <- results |>
+  filter(!is.na(year), year >= 1980) |>
+  mutate(decade = paste0(floor(year / 10) * 10, "s"))
+
+results_decade |> count(genre_class, gender, decade) |>
+  pivot_wider(names_from = decade, values_from = n, values_fill = 0) |>
+  print()
+
+# Model within action only.
+h3_model <- lm(
+  agency_prop ~ gender * decade,
+  data = results_decade |> filter(genre_class == "Action")
+)
+
+tidy(h3_model, conf.int = TRUE) |>
+  kable(digits = 4, caption = "H3: Agency proportion over decades, Action films")
+
+```
+
+```{r Table 5}
+# Table 5: Decade × gender means in action films
+# This table reports the mean outcomes behind the regression in Table 4,
+
+action_decade_means <- results_decade |>
+  filter(genre_class == "Action") |>
+  group_by(decade, gender) |>
+  summarise(
+    n = n(),
+    mean_agency    = mean(agency_prop,    na.rm = TRUE),
+    mean_communion = mean(communion_prop, na.rm = TRUE),
+    mean_ac_score  = mean(ac_score,       na.rm = TRUE),
+    .groups = "drop"
+  )
+
+kable(action_decade_means, 
+      digits = 4,
+      col.names = c("Decade", "Gender", "N", 
+                    "Mean Agency", "Mean Communion", "Mean A-C Score"),
+      caption = "Action films: mean outcomes by decade × gender (N=607)")
+```
+
+
+## Figure 1: Agency and communion by gender × genre
+
+```{r fig1, fig.cap="Figure 1. Mean dictionary-word proportions by gender and genre. Error bars show 95% bootstrap CIs."}
+# ============================================================================
+# FIGURE 1
+# ----------------------------------------------------------------------------
+# A grouped bar plot showing the 4 group means for both outcomes.
+# pivot_longer turns the two outcome columns into one "metric" column so ggplot can facet on metric.
+# ============================================================================
+
+fig1_data <- results |>
+  select(gender, genre_class, agency_prop, communion_prop) |>
+  pivot_longer(
+    cols = c(agency_prop, communion_prop),
+    names_to = "metric",
+    values_to = "prop"
+  ) |>
+  mutate(metric = recode(metric,
+                         "agency_prop"    = "Agency",
+                         "communion_prop" = "Communion"))
+
+ggplot(fig1_data, aes(x = gender, y = prop, fill = gender)) +
+  stat_summary(fun = mean, geom = "col", width = 0.7) +
+  stat_summary(fun.data = mean_cl_boot, geom = "errorbar", width = 0.15) +
+  facet_grid(metric ~ genre_class, scales = "free_y") +
+  scale_y_continuous(labels = percent_format(accuracy = 0.1)) +
+  scale_fill_manual(values = c("f" = "#DEBBE2", "m" = "#BBE2DE")) +
+  labs(x = NULL, y = "Proportion of total tokens",
+       fill = "Gender",
+       title = "Agentic and communal vocabulary by gender and genre") +
+  theme(legend.position = "bottom")
+```
+
+
+## Figure 2: Time trend, 1980s onward
+
+```{r fig2, fig.cap="Figure 2. Mean agency-word proportion over decades, by gender and genre."}
+# ============================================================================
+# FIGURE 2: time trend
+# ============================================================================
+
+fig2_data <- results_decade |>
+  group_by(decade, gender, genre_class) |>
+  summarise(mean_agency = mean(agency_prop, na.rm = TRUE),
+            se = sd(agency_prop, na.rm = TRUE) / sqrt(n()),
+            .groups = "drop")
+
+ggplot(fig2_data, aes(x = decade, y = mean_agency, colour = gender, group = gender)) +
+  geom_line(size = 1) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = mean_agency - 1.96 * se,
+                    ymax = mean_agency + 1.96 * se),
+                width = 0.15) +
+  facet_wrap(~ genre_class) +
+  scale_y_continuous(labels = percent_format(accuracy = 0.1)) +
+  scale_colour_manual(values = c("f" = "#DEBBE2", "m" = "#BBE2DE")) +
+  labs(x = "Decade", y = "Agency-word proportion",
+       colour = "Gender",
+       title = "Agency vocabulary over time, by gender and genre") +
+  theme(legend.position = "bottom")
+```
+
+## Figure 3: Top contributing words
+
+```{r fig3, fig.cap="Figure 3. Most frequent agency and communion words in the corpus."}
+# ============================================================================
+# FIGURE 3 — what words actually drove the counts?
+# ============================================================================
+
+# Apply each dictionary separately with tokens_select, which keeps the
+# actual words that matched (not the category label). Then sum counts.
+agency_matches    <- toks |> tokens_select(pattern = agency_dict,    valuetype = "glob") |> dfm()
+communion_matches <- toks |> tokens_select(pattern = communion_dict, valuetype = "glob") |> dfm()
+
+# Turn into a tidy data frame with the top 15 words per category.
+top_agency <- tibble(
+  word     = featnames(agency_matches),
+  count    = colSums(agency_matches),
+  category = "Agency"
+) |> slice_max(count, n = 15)
+
+top_communion <- tibble(
+  word     = featnames(communion_matches),
+  count    = colSums(communion_matches),
+  category = "Communion"
+) |> slice_max(count, n = 15)
+
+top_words <- bind_rows(top_agency, top_communion)
+
+ggplot(top_words, aes(x = reorder(word, count), y = count, fill = category)) +
+  geom_col() +
+  coord_flip() +
+  facet_wrap(~ category, scales = "free") +
+  scale_fill_manual(values = c("Agency" = "#BBE2DE", "Communion" = "#DEBBE2")) +
+  labs(x = NULL, y = "Token count",
+       title = "Top 15 dictionary-matched words by category") +
+  theme(legend.position = "none")
+```
+
+
+# Validation
+## Validation 1: Bem-derived dictionary
+
+```{r validation-dict}
+# ============================================================================
+# VALIDATION 1: rebuild the analysis with a different dictionary based on the Bem Sex-Role Inventory. If H1,H2 go the same direction with both dictionaries, the conclusion is not an artefact of my word list.
+# ============================================================================
+bem_dict <- dictionary(list(
+  agency = c(
+    # Bem "masculine" items
+    "ambitious", "analytical", "assertive", "athletic", "competitive",
+    "dominant", "forceful", "independent", "individualistic", "leadership",
+    "masculine", "self-reliant", "self-sufficient", "strong"
+  ),
+  communion = c(
+    # Bem "feminine" items
+    "affectionate", "cheerful", "compassionate", "feminine", "gentle",
+    "loyal", "sensitive", "shy", "sympathetic", "tender", "understanding",
+    "warm", "yielding"
+  )
+))
+
+bem_counts <- toks |>
+  tokens_lookup(dictionary = bem_dict, valuetype = "glob") |>
+  dfm() |>
+  convert(to = "data.frame") |>
+  rename(characterID = doc_id) |>
+  left_join(character_docs |> select(characterID, gender, genre_class),
+            by = "characterID") |>
+  mutate(total_tokens = as.integer(total_tokens),
+         ac_score_bem = (agency - communion) / (agency + communion + 1e-9))
+
+# Did H1 replicate? Compare mean A-C score by gender with the Bem dict.
+bem_counts |>
+  group_by(gender) |>
+  summarise(mean_ac_score_bem = mean(ac_score_bem, na.rm = TRUE),
+            .groups = "drop") |>
+  kable(digits = 4,
+        caption = "Validation 1: mean A-C score using Bem-derived dictionary")
+
+t.test(ac_score_bem ~ gender, data = bem_counts) |>
+  tidy() |>
+  kable(digits = 4, caption = "Validation 1: t-test, Bem-derived dictionary")
+```
+
+
+
+## Validation 2: Face validity — reading flagged dialogue
+
+```{r validation-face}
+# ============================================================================
+# VALIDATION 2: extract a few real quotes that scored high on each dimension and read them.
+# ============================================================================
+
+# Top 5 most-agentic characters and a snippet of their dialogue.
+top_agentic <- results |>
+  arrange(desc(agency_prop)) |>
+  slice_head(n = 5) |>
+  left_join(character_docs |> select(characterID, text), by = "characterID") |>
+  mutate(snippet = str_sub(text, 1, 200)) |>
+  select(characterID, gender, genre_class, agency_prop, snippet)
+
+kable(top_agentic, digits = 3,
+      caption = "Validation 2: five highest-agency characters (first 200 chars of dialogue)")
+
+top_communal <- results |>
+  arrange(desc(communion_prop)) |>
+  slice_head(n = 5) |>
+  left_join(character_docs |> select(characterID, text), by = "characterID") |>
+  mutate(snippet = str_sub(text, 1, 200)) |>
+  select(characterID, gender, genre_class, communion_prop, snippet)
+
+kable(top_communal, digits = 3,
+      caption = "Validation 2: five highest-communion characters")
+```
+
+
+## Validation 3: Preprocessing sensitivity (lemmatisation)
+
+```{r validation-preproc}
+# ============================================================================
+# VALIDATION 3: rerun with lemmatisation. If dictionary stems capture most
+# inflected forms already (via the * wildcard), lemmatisation should make
+# little difference. If it does, we learn something about dictionary coverage.
+# ============================================================================
+
+# Apply lemmatisation to the character-level texts.
+lemmatised_docs <- character_docs |>
+  mutate(text_lem = lemmatize_strings(text))
+
+corp_lem <- corpus(lemmatised_docs,
+                   docid_field = "characterID",
+                   text_field = "text_lem")
+toks_lem <- quanteda::tokens(
+  corp_lem,
+  remove_punct   = TRUE,
+  remove_numbers = TRUE
+)
+toks_lem <- quanteda::tokens_tolower(toks_lem)
+
+lem_counts <- toks_lem |>
+  tokens_lookup(dictionary = big_two, valuetype = "glob") |>
+  dfm() |>
+  convert(to = "data.frame") |>
+  rename(characterID = doc_id) |>
+  left_join(character_docs |> select(characterID, gender, genre_class),
+            by = "characterID") |>
+  mutate(total_tokens_lem = as.integer(ntoken(toks_lem)),
+         agency_prop_lem = agency / total_tokens_lem,
+         communion_prop_lem = communion / total_tokens_lem)
+
+# Correlate original vs lemmatised proportions.
+comparison <- results |>
+  select(characterID, agency_prop, communion_prop) |>
+  inner_join(lem_counts |>
+               select(characterID, agency_prop_lem, communion_prop_lem),
+             by = "characterID")
+
+cat("Correlation of agency_prop (original vs lemmatised):",
+    round(cor(comparison$agency_prop, comparison$agency_prop_lem), 3), "\n")
+cat("Correlation of communion_prop (original vs lemmatised):",
+    round(cor(comparison$communion_prop, comparison$communion_prop_lem), 3), "\n")
+```

@@ -177,6 +177,8 @@ cat("Utterances:", nrow(lines), "\n")
 # ============================================================================
 
 # ---------- classify each movie as action, romance, or exclude ----------
+# map_lgl loops through each row's genre list and returens TURE 
+# if 'action' is among them. same for romance.
 movies <- movies |>
   mutate(
     has_action  = map_lgl(genres, ~ "action"  %in% .x),
